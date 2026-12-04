@@ -71,7 +71,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -1335,19 +1334,6 @@ std::vector<int64_t> SelectReductionTileSizes(
   if (reduction_size <= 64 || minor_parallel_elements < 32) {
     return {reduction_size};
   }
-  // Tiled reduction loops accumulate across iterations in the output element
-  // type, which below 32 bits is only exact for min/max. Other reducers produce
-  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
-  // larger than the partial sum of one iteration.
-  const PrimitiveType type = dim.hlo->shape().element_type();
-  if (primitive_util::IsFloatingPointType(type) &&
-      primitive_util::BitWidth(type) <= 16) {
-    const std::optional<ReductionKind> kind =
-        MatchReductionComputation(dim.hlo->to_apply());
-    if (kind != ReductionKind::MIN && kind != ReductionKind::MAX) {
-      return {reduction_size};
-    }
-  }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the
   // parallel tile can be that much wider. 16 is an empirical heuristic.
@@ -1560,17 +1546,12 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
       base->tiling_space->GetValidTilings(
           [tile_reduction_dims](const TilingSpace::DimensionInfo& dim)
               -> absl::StatusOr<std::vector<int64_t>> {
-            if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
-              if (dim.hlo->opcode() == HloOpcode::kReduce) {
-                if (!tile_reduction_dims) {
-                  return std::vector<int64_t>{dim.dimension_size};
-                }
-                return SelectReductionTileSizes(dim);
-              }
-              if (dim.hlo->opcode() == HloOpcode::kScan &&
-                  dim.dimension_size <= kMaxRowLocalScanDimSize) {
+            if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+                dim.hlo->opcode() == HloOpcode::kReduce) {
+              if (!tile_reduction_dims) {
                 return std::vector<int64_t>{dim.dimension_size};
               }
+              return SelectReductionTileSizes(dim);
             }
             return GetPowerOf2TileSizesInRange(dim.dimension_size);
           }));
