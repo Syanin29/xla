@@ -43,7 +43,7 @@ extern "C" {
 //==============================================================================
 #define XLA_FFI_Extension_KernelRegistry 130
 #define XLA_FFI_Extension_KernelRegistry_MajorVersion 0
-#define XLA_FFI_Extension_KernelRegistry_MinorVersion 5
+#define XLA_FFI_Extension_KernelRegistry_MinorVersion 6
 
 //===----------------------------------------------------------------------===//
 // Kernel Registry Extension API
@@ -146,8 +146,7 @@ struct XLA_FFI_KernelRegistry_Launch_Args {
 XLA_FFI_DEFINE_STRUCT_TRAITS(XLA_FFI_KernelRegistry_Launch_Args, launch_params);
 
 // Launches a previously registered `XLA_FFI_Kernel*` on the current execution
-// stream using `args->launch_params`. PDL is fixed at registration time;
-// `launch_params->uses_pdl` is ignored.
+// stream using `args->launch_params`. PDL is fixed at registration time.
 // Valid stages: Execute.
 // Lifetime:
 // - `launch_params` and its `args` array are copied before `launch_kernel`

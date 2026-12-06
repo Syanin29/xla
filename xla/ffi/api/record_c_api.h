@@ -42,7 +42,7 @@ extern "C" {
 //==============================================================================
 #define XLA_FFI_Extension_Record 128
 #define XLA_FFI_Extension_Record_MajorVersion 0
-#define XLA_FFI_Extension_Record_MinorVersion 6
+#define XLA_FFI_Extension_Record_MinorVersion 7
 
 //===----------------------------------------------------------------------===//
 // Command Buffer Recording API (FFI Record)
@@ -62,25 +62,18 @@ typedef enum XLA_FFI_RecordAction {
   XLA_FFI_RecordAction_Update = 1,
 } XLA_FFI_RecordAction;
 
-// The kernel to launch from a record command. Exactly one of `kernel` and
-// `function` must be set.
+// The kernel to launch from a record command.
 typedef struct XLA_FFI_RecordKernel {
   size_t struct_size;
   XLA_FFI_InternalExtension* extension_start;
 
   // A kernel registered through the KernelRegistry extension. Must belong to
   // the currently executing XLA executable, which owns it until destruction.
-  // PDL is fixed at registration time; `launch_params->uses_pdl` is ignored.
+  // PDL is fixed at registration time.
   const XLA_FFI_Kernel* kernel;
-
-  // Deprecated, will be removed: a device function handle loaded by the caller
-  // (e.g. CUfunction or hipFunction_t). The caller keeps it alive while the
-  // command buffer is in use. `function_name` is only used for logging.
-  void* function;
-  XLA_FFI_ByteSpan function_name;
 } XLA_FFI_RecordKernel;
 
-XLA_FFI_DEFINE_STRUCT_TRAITS(XLA_FFI_RecordKernel, function_name);
+XLA_FFI_DEFINE_STRUCT_TRAITS(XLA_FFI_RecordKernel, kernel);
 
 // API for recording kernel invocations for FFI clients.
 // Usage:
