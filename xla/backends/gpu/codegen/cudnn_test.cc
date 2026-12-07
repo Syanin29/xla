@@ -17,10 +17,13 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
@@ -47,6 +50,8 @@ limitations under the License.
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/dump.h"
 #include "xla/service/gpu/cublas_cudnn.h"
@@ -54,6 +59,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_dnn.h"
 #include "xla/stream_executor/device_description.h"
@@ -1547,6 +1553,130 @@ INSTANTIATE_TEST_SUITE_P(
                                          cd::kLe, cd::kLt)),
     CompareTestParamsToString);
 
+TEST_F(CuDnnFusionExecutionTest, PredToFloatConvertNormalizesNonStandardBytes) {
+  constexpr absl::string_view kHlo = R"(
+fusion_computation {
+  p0 = f32[32,32] parameter(0)
+  p1 = pred[32,32] parameter(1)
+  c = f32[32,32] convert(p1)
+  ROOT d = f32[32,32] dot(p0, c),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY e {
+  p0 = f32[32,32] parameter(0)
+  raw = u8[32,32] parameter(1)
+  p = pred[32,32] bitcast-convert(raw)
+  ROOT r = f32[32,32] fusion(p0, p), kind=kCustom,
+    calls=fusion_computation,
+    backend_config={"fusion_backend_config":{"kind":"__cudnn$fusion"}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::vector<float> lhs_data(32 * 32, 0.0f);
+  for (int i = 0; i < 32; ++i) {
+    lhs_data[i * 32 + i] = 1.0f;
+  }
+  constexpr std::array<uint8_t, 5> kRawValues = {0, 1, 2, 128, 255};
+  std::vector<uint8_t> raw_data(32 * 32);
+  for (int i = 0; i < 32 * 32; ++i) {
+    raw_data[i] = kRawValues[i % kRawValues.size()];
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal lhs, LiteralUtil::CreateR1<float>(lhs_data).Reshape({32, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      Literal raw, LiteralUtil::CreateR1<uint8_t>(raw_data).Reshape({32, 32}));
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&lhs, &raw},
+                            ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
+TEST_F(CuDnnFusionExecutionTest, FloatToPredConvertUsesNotEqualZero) {
+  constexpr absl::string_view kHlo = R"(
+fusion_computation {
+  p0 = f32[32,32] parameter(0)
+  p1 = f32[32,32] parameter(1)
+  p2 = f32[32,32] parameter(2)
+  d = f32[32,32] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  s = f32[32,32] add(d, p2)
+  ROOT c = pred[32,32] convert(s)
+}
+
+ENTRY e {
+  p0 = f32[32,32] parameter(0)
+  p1 = f32[32,32] parameter(1)
+  p2 = f32[32,32] parameter(2)
+  r = pred[32,32] fusion(p0, p1, p2), kind=kCustom,
+    calls=fusion_computation,
+    backend_config={"fusion_backend_config":{"kind":"__cudnn$fusion"}}
+  ROOT out = u8[32,32] bitcast-convert(r)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(Literal zeros, LiteralUtil::CreateR1<float>(
+                                          std::vector<float>(32 * 32, 0.0f))
+                                          .Reshape({32, 32}));
+  const std::array<float, 9> kValues = {
+      0.0f,
+      -0.0f,
+      0.5f,
+      -0.5f,
+      2.0f,
+      -2.0f,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+  std::vector<float> bias_data(32 * 32);
+  for (int i = 0; i < 32 * 32; ++i) {
+    bias_data[i] = kValues[i % kValues.size()];
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal bias, LiteralUtil::CreateR1<float>(bias_data).Reshape({32, 32}));
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&zeros, &zeros, &bias},
+                            ErrorSpec{/*aabs=*/0.0, /*arel=*/0.0}));
+}
+
+TEST_F(CuDnnFusionExecutionTest, Int32ToPredConvertUsesNotEqualZero) {
+  if (!IsAtLeastCuDnn91()) {
+    GTEST_SKIP() << "Integer math requires cuDNN 9.1+.";
+  }
+  constexpr absl::string_view kHlo = R"(
+fusion_computation {
+  p0 = f32[32,32] parameter(0)
+  p1 = s32[32,32] parameter(1)
+  p = pred[32,32] convert(p1)
+  c = f32[32,32] convert(p)
+  ROOT d = f32[32,32] dot(p0, c),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY e {
+  p0 = f32[32,32] parameter(0)
+  p1 = s32[32,32] parameter(1)
+  ROOT r = f32[32,32] fusion(p0, p1), kind=kCustom,
+    calls=fusion_computation,
+    backend_config={"fusion_backend_config":{"kind":"__cudnn$fusion"}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::vector<float> lhs_data(32 * 32, 0.0f);
+  for (int i = 0; i < 32; ++i) {
+    lhs_data[i * 32 + i] = 1.0f;
+  }
+  constexpr std::array<int32_t, 6> kValues = {0, 1, 2, 256, -1, -256};
+  std::vector<int32_t> rhs_data(32 * 32);
+  for (int i = 0; i < 32 * 32; ++i) {
+    rhs_data[i] = kValues[i % kValues.size()];
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal lhs, LiteralUtil::CreateR1<float>(lhs_data).Reshape({32, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      Literal rhs, LiteralUtil::CreateR1<int32_t>(rhs_data).Reshape({32, 32}));
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&lhs, &rhs},
+                            ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
 class SelectTest : public CuDnnFusionExecutionTest,
                    public ::testing::WithParamInterface<PrimitiveType> {};
 
@@ -2438,6 +2568,94 @@ ENTRY %wrapper_fused_add.99.clone (param_0.19807: s32[1], param_1.19705: pred[1]
 }
 )",
                             ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-4}));
+}
+
+TEST_F(CuDnnNonGemmFusionTest, PredToTargetNormalizesNonStandardBytes) {
+  constexpr absl::string_view kHloTemplate = R"(
+HloModule pred_convert_module, entry_computation_layout={(pred[5]{0})->$0[5]{0}}
+
+%fused_convert (p0: pred[5]) -> $0[5] {
+  %p0 = pred[5]{0} parameter(0)
+  ROOT %c = $0[5]{0} convert(%p0)
+}
+
+ENTRY %e (p0: pred[5]) -> $0[5] {
+  %p0 = pred[5]{0} parameter(0)
+  ROOT %fusion = $0[5]{0} fusion(%p0), kind=kLoop, calls=%fused_convert,
+    backend_config={"fusion_backend_config": {kind: "__cudnn$$fusion"}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(Literal input,
+                       LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 128, 255})
+                           .BitcastConvert(ShapeUtil::MakeShape(PRED, {5})));
+  for (absl::string_view type : {"f32", "s32", "s8"}) {
+    SCOPED_TRACE(type);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::Substitute(kHloTemplate, type)));
+    EXPECT_TRUE(RunAndCompare(std::move(module), {&input},
+                              ErrorSpec{/*aabs=*/0.0, /*arel=*/0.0}));
+  }
+}
+
+TEST_F(CuDnnNonGemmFusionTest, FloatToPredUsesNotEqualZero) {
+  constexpr absl::string_view kHlo = R"(
+HloModule float_to_pred_module, entry_computation_layout={(f32[9]{0})->pred[9]{0}}
+
+%fused_convert (p0: f32[9]) -> pred[9] {
+  %p0 = f32[9]{0} parameter(0)
+  ROOT %c = pred[9]{0} convert(%p0)
+}
+
+ENTRY %e (p0: f32[9]) -> pred[9] {
+  %p0 = f32[9]{0} parameter(0)
+  ROOT %fusion = pred[9]{0} fusion(%p0), kind=kLoop, calls=%fused_convert,
+    backend_config={"fusion_backend_config": {kind: "__cudnn$fusion"}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  Literal input = LiteralUtil::CreateR1<float>({
+      0.0f,
+      -0.0f,
+      0.5f,
+      -0.5f,
+      2.0f,
+      -2.0f,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  });
+  ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&input}));
+  ASSERT_OK_AND_ASSIGN(Literal result_u8,
+                       result.BitcastConvert(ShapeUtil::MakeShape(U8, {9})));
+  EXPECT_THAT(result_u8.data<uint8_t>(),
+              ::testing::ElementsAre(0, 0, 1, 1, 1, 1, 1, 1, 1));
+}
+
+TEST_F(CuDnnNonGemmFusionTest, Int32ToPredUsesNotEqualZero) {
+  constexpr absl::string_view kHlo = R"(
+HloModule s32_to_pred_module, entry_computation_layout={(s32[6]{0})->pred[6]{0}}
+
+%fused_convert (p0: s32[6]) -> pred[6] {
+  %p0 = s32[6]{0} parameter(0)
+  ROOT %c = pred[6]{0} convert(%p0)
+}
+
+ENTRY %e (p0: s32[6]) -> pred[6] {
+  %p0 = s32[6]{0} parameter(0)
+  ROOT %fusion = pred[6]{0} fusion(%p0), kind=kLoop, calls=%fused_convert,
+    backend_config={"fusion_backend_config": {kind: "__cudnn$fusion"}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  Literal input = LiteralUtil::CreateR1<int32_t>({0, 1, 2, 256, -1, -256});
+  ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&input}));
+  ASSERT_OK_AND_ASSIGN(Literal result_u8,
+                       result.BitcastConvert(ShapeUtil::MakeShape(U8, {6})));
+  EXPECT_THAT(result_u8.data<uint8_t>(),
+              ::testing::ElementsAre(0, 1, 1, 1, 1, 1));
 }
 
 TEST_F(CuDnnNonGemmFusionTest, ConvertBitcastReshape) {
@@ -3812,6 +4030,40 @@ CHECK:   "data_type": "FLOAT",
 CHECK:   "dim": [{{[[:space:]]*2,[[:space:]]*32,[[:space:]]*9,[[:space:]]*9[[:space:]]*}}],
 CHECK:   "name": "conv",
 CHECK:   "stride": [{{[[:space:]]*2592,[[:space:]]*1,[[:space:]]*288,[[:space:]]*32[[:space:]]*}}],
+)"));
+}
+
+TEST_F(CuDnnFusionFileCheckTest, ConvInputPredToS8ConvertNotElided) {
+  constexpr absl::string_view kHloText = R"(
+fusion {
+  input = pred[2,9,9,17] parameter(0)
+  filter = s8[32,3,3,17] parameter(1)
+  c = s8[2,9,9,17] convert(input)
+  ROOT conv = s32[2,9,9,32] convolution(c, filter),
+    window={size=3x3 pad=1_1x1_1},
+    dim_labels=b01f_o01i->b01f,
+    feature_group_count=1,
+    convolution_kind=fprop
+}
+
+ENTRY Test {
+  input = pred[2,9,9,17] parameter(0)
+  filter = s8[32,3,3,17] parameter(1)
+  ROOT conv = s32[2,9,9,32] fusion(input, filter), kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config": {kind: "__cudnn$fusion"}}
+})";
+
+  EXPECT_TRUE(*RunCuDnnFileCheck(kHloText, R"(
+CHECK: "nodes": [
+CHECK-NOT: "mode": "IDENTITY"
+CHECK: "mode": "CMP_NEQ"
+CHECK-NOT: "mode": "IDENTITY"
+CHECK: "tag": "CONV_FPROP"
+CHECK: "tensors"
+CHECK: "data_type": "INT8",
+CHECK: "dim": [{{[[:space:]]*1,[[:space:]]*1,[[:space:]]*1,[[:space:]]*1[[:space:]]*}}],
+CHECK: "is_pass_by_value": true,
+CHECK: "name": "c_zero",
 )"));
 }
 }  // namespace
